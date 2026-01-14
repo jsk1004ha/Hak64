@@ -1011,7 +1011,7 @@ class HyperDimensionalHakbeom:
 
         # --- Group 15: Meta (60-63) ---
         elif s == 60:  # Eval/Code
-            if cmd == '!':  # EVAL (str_id) - HDH 코드 실행
+            if cmd == '!':  # EVAL (str_id) - Hak64 코드 실행
                 sid = self._pop()
                 code = self.strings.get(sid, "")
                 # 새 인터프리터로 실행 (안전을 위해 상태 공유 안함)
