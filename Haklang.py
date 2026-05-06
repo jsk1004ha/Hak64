@@ -5,6 +5,217 @@ import math
 import hashlib
 import base64
 
+# =========================================================
+# === 디버거 클래스 ===
+# =========================================================
+
+class HakDebugger:
+    """Haklang 인터프리터용 대화형 디버거"""
+    
+    def __init__(self, interpreter):
+        self.interpreter = interpreter
+        self.breakpoints = set()      # PC 위치 브레이크포인트
+        self.stepping = True          # 스텝 모드 (시작시 True)
+        self.running = True           # 디버거 실행 중
+        self.tokens = []              # 토큰 목록 (참조용)
+        
+    def show_help(self):
+        """도움말 출력"""
+        print("""
+╔════════════════════════════════════════════════════════════╗
+║                  🐛 Haklang 디버거 도움말                    ║
+╠════════════════════════════════════════════════════════════╣
+║  step, s       │ 한 명령 실행                              ║
+║  next, n       │ 다음 명령까지 실행 (step과 동일)          ║
+║  continue, c   │ 다음 브레이크포인트까지 실행              ║
+║  run, r        │ 끝까지 실행 (디버그 종료)                 ║
+║────────────────┼───────────────────────────────────────────║
+║  stack, st     │ 스택 내용 출력                            ║
+║  heap, h       │ 힙 내용 출력                              ║
+║  state, i      │ 현재 상태 정보 출력                       ║
+║  tokens, t     │ 토큰 목록 출력 (현재 위치 표시)           ║
+║────────────────┼───────────────────────────────────────────║
+║  break N, b N  │ PC=N에 브레이크포인트 설정                ║
+║  clear N, cl N │ PC=N 브레이크포인트 해제                  ║
+║  list, l       │ 브레이크포인트 목록                       ║
+║────────────────┼───────────────────────────────────────────║
+║  quit, q       │ 디버그 종료 (프로그램 종료)               ║
+║  help, ?       │ 이 도움말 출력                            ║
+╚════════════════════════════════════════════════════════════╝
+""")
+    
+    def show_state(self, pc, state, char):
+        """현재 상태 출력"""
+        cmd_names = {'!': 'EXEC1', '?': 'EXEC2', '.': 'EXEC3', ',': 'EXEC4'}
+        char_desc = cmd_names.get(char, 'STATE_CHG')
+        if char == '쿰':
+            char_desc = 'STATE++'
+        elif char == '척':
+            char_desc = 'STATE--'
+        
+        print(f"┌─────────────────────────────────────────────┐")
+        print(f"│ 📍 PC: {pc:4d} │ State: {state:2d} │ Token: '{char}' ({char_desc})")
+        print(f"│ 💰 Stack: {self.interpreter.stack[-5:] if self.interpreter.stack else '(empty)'}")
+        print(f"└─────────────────────────────────────────────┘")
+    
+    def show_tokens(self, current_pc):
+        """토큰 목록 출력 (현재 위치 표시)"""
+        if not self.tokens:
+            print("토큰 없음")
+            return
+        
+        # 현재 PC 주변 토큰 표시 (앞 5개, 뒤 10개)
+        start = max(0, current_pc - 5)
+        end = min(len(self.tokens), current_pc + 11)
+        
+        print(f"토큰 목록 (총 {len(self.tokens)}개, PC={current_pc}):")
+        line = ""
+        for i in range(start, end):
+            if i == current_pc:
+                line += f"[{self.tokens[i]}]"
+            else:
+                line += f" {self.tokens[i]} "
+        print(f"  ...{line}...")
+        
+        # PC 숫자 표시
+        nums = ""
+        for i in range(start, end):
+            if i == current_pc:
+                nums += f"[{i:^{len(self.tokens[i])}d}]"
+            else:
+                nums += f" {i:^{len(self.tokens[i])}d} "
+        print(f"  ...{nums}...")
+    
+    def prompt(self, pc, state, char):
+        """디버거 프롬프트 - 사용자 명령 처리"""
+        while True:
+            try:
+                cmd = input("(hak-dbg) ").strip().lower()
+            except EOFError:
+                self.running = False
+                self.interpreter.running = False
+                return False
+            except KeyboardInterrupt:
+                print("\n디버그 중단됨")
+                self.running = False
+                self.interpreter.running = False
+                return False
+            
+            if not cmd:
+                cmd = 's'  # 기본 명령: step
+            
+            parts = cmd.split()
+            main_cmd = parts[0]
+            
+            # Step 명령
+            if main_cmd in ('s', 'step', 'n', 'next'):
+                return True  # 한 단계 실행
+            
+            # Continue 명령
+            elif main_cmd in ('c', 'continue'):
+                self.stepping = False
+                return True
+            
+            # Run 명령 (끝까지 실행)
+            elif main_cmd in ('r', 'run'):
+                self.stepping = False
+                self.breakpoints.clear()
+                return True
+            
+            # Stack 출력
+            elif main_cmd in ('st', 'stack'):
+                print(f"📚 Stack ({len(self.interpreter.stack)} items):")
+                if self.interpreter.stack:
+                    for i, val in enumerate(self.interpreter.stack):
+                        marker = " <- TOP" if i == len(self.interpreter.stack) - 1 else ""
+                        print(f"  [{i:3d}] {val}{marker}")
+                else:
+                    print("  (empty)")
+            
+            # Heap 출력
+            elif main_cmd in ('h', 'heap'):
+                print(f"🗄️  Heap ({len(self.interpreter.heap)} entries):")
+                if self.interpreter.heap:
+                    for addr, val in sorted(self.interpreter.heap.items()):
+                        char_repr = chr(val) if 32 <= val < 127 else '?'
+                        print(f"  [{addr:4d}] = {val:6d} ('{char_repr}')")
+                else:
+                    print("  (empty)")
+            
+            # State 출력
+            elif main_cmd in ('i', 'state', 'info'):
+                print(f"═══════════════════════════════════════════")
+                print(f"  📍 PC (Program Counter): {pc}")
+                print(f"  🔄 State: {state} (0-63)")
+                print(f"  📝 Current Token: '{char}'")
+                print(f"  💰 Stack depth: {len(self.interpreter.stack)}")
+                print(f"  🗄️  Heap entries: {len(self.interpreter.heap)}")
+                print(f"  📞 Call stack depth: {len(self.interpreter.call_stack)}")
+                print(f"  🔖 Aux stack depth: {len(self.interpreter.aux_stack)}")
+                print(f"  🏃 Running: {self.interpreter.running}")
+                print(f"═══════════════════════════════════════════")
+            
+            # Tokens 출력
+            elif main_cmd in ('t', 'tokens'):
+                self.show_tokens(pc)
+            
+            # Breakpoint 설정
+            elif main_cmd in ('b', 'break'):
+                if len(parts) >= 2:
+                    try:
+                        bp_pc = int(parts[1])
+                        self.breakpoints.add(bp_pc)
+                        print(f"🔴 Breakpoint set at PC={bp_pc}")
+                    except ValueError:
+                        print("❌ 사용법: break <PC번호>")
+                else:
+                    print("❌ 사용법: break <PC번호>")
+            
+            # Breakpoint 해제
+            elif main_cmd in ('cl', 'clear'):
+                if len(parts) >= 2:
+                    try:
+                        bp_pc = int(parts[1])
+                        if bp_pc in self.breakpoints:
+                            self.breakpoints.remove(bp_pc)
+                            print(f"⚪ Breakpoint cleared at PC={bp_pc}")
+                        else:
+                            print(f"❌ No breakpoint at PC={bp_pc}")
+                    except ValueError:
+                        print("❌ 사용법: clear <PC번호>")
+                else:
+                    print("❌ 사용법: clear <PC번호>")
+            
+            # Breakpoint 목록
+            elif main_cmd in ('l', 'list'):
+                if self.breakpoints:
+                    print(f"🔴 Breakpoints: {sorted(self.breakpoints)}")
+                else:
+                    print("⚪ No breakpoints set")
+            
+            # Quit 명령
+            elif main_cmd in ('q', 'quit', 'exit'):
+                print("디버거 종료")
+                self.running = False
+                self.interpreter.running = False
+                return False
+            
+            # Help 명령
+            elif main_cmd in ('?', 'help'):
+                self.show_help()
+            
+            else:
+                print(f"❌ Unknown command: '{main_cmd}'. Type 'help' or '?' for help.")
+    
+    def should_break(self, pc):
+        """브레이크포인트 체크"""
+        if pc in self.breakpoints:
+            self.stepping = True
+            print(f"\n🔴 Breakpoint hit at PC={pc}")
+            return True
+        return self.stepping
+
+
 class HyperDimensionalHakbeom:
     def __init__(self):
         self.stack = []
@@ -31,6 +242,10 @@ class HyperDimensionalHakbeom:
         self.cursor_x = 0
         self.cursor_y = 0
         self.next_id = 0    # 자료구조 ID 생성용
+        
+        # 디버그 모드
+        self.debug_mode = False
+        self.debugger = None
 
     def _pop(self):
         return self.stack.pop() if self.stack else 0
@@ -38,7 +253,14 @@ class HyperDimensionalHakbeom:
     def _push(self, val):
         self.stack.append(int(val))
 
-    def run(self, source_code):
+    def run(self, source_code, debug=False, fast=False):
+        # 같은 인터프리터 인스턴스를 여러 번 재사용해도 이전 실행의
+        # HALT/EXIT 상태가 다음 실행을 즉시 멈추게 하지 않도록 초기화한다.
+        self.running = True
+        self.pc = 0
+        self.debug_mode = False
+        self.debugger = None
+
         # 0. 코드 형식 검증: 시작과 끝 확인
         START_MARKER = "학범아 밥 먹자~"
         END_MARKER = "학범아 그만 먹어!"
@@ -66,6 +288,24 @@ class HyperDimensionalHakbeom:
         if not tokens:
             return
         
+        # 디버그 모드 설정
+        self.debug_mode = debug
+        debugger = None
+        if debug:
+            debugger = HakDebugger(self)
+            debugger.tokens = tokens
+            self.debugger = debugger
+            print("\n🐛 === Haklang 디버그 모드 ===")
+            print(f"   총 {len(tokens)}개의 토큰 로드됨")
+            print("   'help' 또는 '?'를 입력하여 명령어 확인")
+            print("   'step' 또는 's'로 한 단계씩 실행")
+            print("="*45 + "\n")
+        
+        # fast 모드 저장 (SLEEP 스킵용)
+        self.fast_mode = fast
+        if fast:
+            print("⚡ Fast 모드: SLEEP 명령 스킵됨\n")
+        
         # 2. 로컬 변수 캐싱 (속성 접근 오버헤드 제거)
         pc = 0
         state = self.state
@@ -73,9 +313,18 @@ class HyperDimensionalHakbeom:
         tokens_len = len(tokens)
         execute_cmd = self._execute_command
         
-        # 3. 최적화된 메인 루프
+        # 3. 메인 루프 (디버그 모드 지원)
         while pc < tokens_len and running:
+            self.pc = pc
             char = tokens[pc]
+            
+            # 디버그 모드: 브레이크포인트 체크 및 프롬프트
+            if debugger and debugger.running:
+                if debugger.should_break(pc):
+                    self.state = state  # 상태 동기화
+                    debugger.show_state(pc, state, char)
+                    if not debugger.prompt(pc, state, char):
+                        break  # 사용자가 quit 입력
             
             if char == '쿰':
                 state = (state + 1) & 63  # % 64 대신 비트 연산
@@ -95,6 +344,12 @@ class HyperDimensionalHakbeom:
         # 최종 상태 저장
         self.state = state
         self.running = running
+        self.pc = pc
+        
+        if debug:
+            print(f"\n🐛 디버그 종료. 최종 상태: State={state}, PC={pc}")
+            print(f"   Stack: {self.stack}")
+            print(f"   Heap entries: {len(self.heap)}\n")
 
     def _execute_command(self, cmd, current_pc, tokens):
         """명령어 실행. 점프 시 새 PC 반환, 아니면 None 반환"""
@@ -358,7 +613,8 @@ class HyperDimensionalHakbeom:
         elif s == 27: # Util
             if cmd == '!':  # SLEEP (밀리초 대기)
                 ms = self._pop()
-                time.sleep(ms / 1000)
+                if not getattr(self, 'fast_mode', False):
+                    time.sleep(ms / 1000)
             elif cmd == '?':  # TIME (현재 시간 타임스탬프)
                 self._push(int(time.time()))
             elif cmd == '.':  # RAND (0~스택값 사이 난수)
@@ -1086,28 +1342,77 @@ if __name__ == "__main__":
     print("=== Hyper-Dimensional Hakbeom Emulator v2.0 ===")
     interpreter = HyperDimensionalHakbeom()
     
-    if len(sys.argv) > 1:
+    # 인자 파싱
+    args = sys.argv[1:]
+    debug_mode = False
+    fast_mode = False
+    file_path = None
+    
+    for arg in args:
+        if arg in ('--debug', '-d'):
+            debug_mode = True
+        elif arg in ('--fast', '-f'):
+            fast_mode = True
+        elif arg == '-':
+            file_path = arg
+        elif not arg.startswith('-'):
+            file_path = arg
+    
+    if file_path:
         # 파일 경로가 인자로 주어진 경우
-        file_path = sys.argv[1]
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                code = f.read()
-            print(f"📄 파일 실행: {file_path}\n")
-            interpreter.run(code)
+            if file_path == '-':
+                code = sys.stdin.read()
+            else:
+                with open(file_path, 'r', encoding='utf-8') as f:
+                    code = f.read()
+            mode_str = []
+            if debug_mode:
+                mode_str.append("디버그")
+            if fast_mode:
+                mode_str.append("Fast")
+            if mode_str:
+                source_label = "표준 입력" if file_path == '-' else file_path
+                print(f"📄 파일 {'+'.join(mode_str)} 모드로 실행: {source_label}\n")
+            else:
+                source_label = "표준 입력" if file_path == '-' else file_path
+                print(f"📄 파일 실행: {source_label}\n")
+            interpreter.run(code, debug=debug_mode, fast=fast_mode)
         except FileNotFoundError:
             print(f"❌ 파일을 찾을 수 없습니다: {file_path}")
         except Exception as e:
             print(f"❌ 오류 발생: {e}")
+    elif not sys.stdin.isatty():
+        # README의 `python Haklang.py < file.hak` 사용법처럼 파일을
+        # 리다이렉션하거나 파이프로 전달한 코드를 그대로 실행한다.
+        code = sys.stdin.read()
+        if code.strip():
+            mode_str = []
+            if debug_mode:
+                mode_str.append("디버그")
+            if fast_mode:
+                mode_str.append("Fast")
+            if mode_str:
+                print(f"📄 표준 입력 {'+'.join(mode_str)} 모드로 실행\n")
+            else:
+                print("📄 표준 입력 실행\n")
+            interpreter.run(code, debug=debug_mode, fast=fast_mode)
+        else:
+            print("❌ 표준 입력으로 받은 코드가 비어 있습니다.")
     else:
         # 인자 없으면 기본 테스트 코드 실행
-        print("💡 사용법: python Haklang.py <파일경로.hak>")
-        print("   예시: python Haklang.py examples/hello.hak\n")
+        print("💡 사용법: python Haklang.py <파일경로.hak> [옵션]")
+        print("   예시: python Haklang.py examples/hello.hak")
+        print("         python Haklang.py --fast < examples/hello.hak")
+        print("         python Haklang.py - --fast < examples/hello.hak")
+        print("   옵션: --debug, -d : 디버그 모드")
+        print("         --fast, -f  : SLEEP 스킵 (빠른 실행)\n")
         print("🔧 기본 테스트 코드 실행 중...\n")
         test_code = """
 학범아 밥 먹자~
 쿰, , 쿰쿰쿰! """ + ("쿰"*24) + """!
 학범아 그만 먹어!
 """
-        interpreter.run(test_code)
+        interpreter.run(test_code, debug=debug_mode, fast=fast_mode)
     
     print("\n=== 학범이가 밥을 다 먹었습니다 ===")
